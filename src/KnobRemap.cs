@@ -47,6 +47,7 @@ namespace KnobRemap
         public bool Smooth = true;        // 平滑滚动
         public bool VolumeGuard = true;   // 音量保护
         public bool AutoStart = false;
+        public bool ScrollMode = true;    // true=翻页模式，false=音量模式（点按旋钮切换）
         public string Match = "VID_05AC&PID_024F";
 
         private string Path_ = "";
@@ -72,6 +73,7 @@ namespace KnobRemap
                         case "Smooth": Smooth = v == "1"; break;
                         case "VolumeGuard": VolumeGuard = v == "1"; break;
                         case "AutoStart": AutoStart = v == "1"; break;
+                        case "ScrollMode": ScrollMode = v == "1"; break;
                         case "Match": if (v.Length > 0) Match = v; break;
                     }
                 }
@@ -96,6 +98,7 @@ namespace KnobRemap
                     "Smooth=" + (Smooth ? "1" : "0"),
                     "VolumeGuard=" + (VolumeGuard ? "1" : "0"),
                     "AutoStart=" + (AutoStart ? "1" : "0"),
+                    "ScrollMode=" + (ScrollMode ? "1" : "0"),
                     "Match=" + Match,
                 }, new UTF8Encoding(false));
             }
@@ -193,6 +196,31 @@ namespace KnobRemap
                 catch { return false; }
             }
         }
+
+        public static bool TryGetMute(out bool mute)
+        {
+            mute = false;
+            lock (_lock)
+            {
+                if (!Ensure()) return false;
+                try { return _vol.GetMute(out mute) == 0; }
+                catch { return false; }
+            }
+        }
+
+        public static bool TrySetMute(bool mute)
+        {
+            lock (_lock)
+            {
+                if (!Ensure()) return false;
+                try
+                {
+                    Guid ctx = Guid.Empty;
+                    return _vol.SetMute(mute, ref ctx) == 0;
+                }
+                catch { return false; }
+            }
+        }
     }
 
     internal static class SelfTest
@@ -233,18 +261,37 @@ namespace KnobRemap
             _tray.Visible = true;
 
             BuildMenu(settings);
+
+            _form.OnModeChanged = (scroll) =>
+            {
+                if (_modeItem != null)
+                    _modeItem.Text = "当前模式：" + (scroll ? "翻页" : "音量") + "（点按旋钮切换）";
+                _tray.ShowBalloonTip(1200, "模式切换",
+                    scroll ? "已切到【翻页】——转旋钮滚动页面" : "已切到【音量】——转旋钮调音量",
+                    ToolTipIcon.Info);
+            };
+
             _tray.DoubleClick += (s, e) => _tray.ShowBalloonTip(1500, "KnobRemap",
-                "灵敏度: " + settings.StepPerTick.ToString("0.0", CultureInfo.InvariantCulture) + " 格/刻度",
+                "灵敏度: " + settings.StepPerTick.ToString("0.0", CultureInfo.InvariantCulture) + " 格/刻度"
+                + " · 模式: " + (settings.ScrollMode ? "翻页" : "音量"),
                 ToolTipIcon.Info);
         }
 
         private readonly List<ToolStripMenuItem> _sensItems = new List<ToolStripMenuItem>();
+        private ToolStripMenuItem _modeItem;
         private Settings _settings;
 
         private void BuildMenu(Settings settings)
         {
             _settings = settings;
             var menu = new ContextMenuStrip();
+
+            _modeItem = new ToolStripMenuItem(
+                "当前模式：" + (settings.ScrollMode ? "翻页" : "音量") + "（点按旋钮切换）",
+                null,
+                (s, e) => _form.ToggleModePublic());
+            menu.Items.Add(_modeItem);
+            menu.Items.Add(new ToolStripSeparator());
 
             var sens = new ToolStripMenuItem("灵敏度（每刻度滚动格数）");
             _sensItems.Clear();
@@ -403,8 +450,9 @@ namespace KnobRemap
         private const uint RIDI_DEVICENAME = 0x20000007;
         private const uint RIM_TYPEHID = 2;
 
-        private const byte VK_VOLUME_UP = 0xAF;
+        private const byte VK_VOLUME_MUTE = 0xAD;
         private const byte VK_VOLUME_DOWN = 0xAE;
+        private const byte VK_VOLUME_UP = 0xAF;
 
         private const uint INPUT_MOUSE = 0;
         private const uint MOUSEEVENTF_WHEEL = 0x0800;
@@ -514,6 +562,13 @@ namespace KnobRemap
         private float _volBefore = -1f;
         private bool _volArmed = false;
 
+        // 静音保护（点按旋钮时不应真的静音，只用于切换模式）
+        private readonly Timer _muteTimer = new Timer();
+        private bool _muteBefore = false;
+
+        // 模式切换回调：参数 true=翻页模式
+        public Action<bool> OnModeChanged;
+
         public HiddenForm(Settings settings, bool probe)
         {
             _settings = settings;
@@ -532,11 +587,15 @@ namespace KnobRemap
 
             _volTimer.Interval = 220;
             _volTimer.Tick += (s, e) => OnVolumeCheck();
+
+            _muteTimer.Interval = 200;
+            _muteTimer.Tick += (s, e) => OnMuteCheck();
         }
 
         public void ApplySettings()
         {
-            Log("settings: step=" + _settings.StepPerTick + " smooth=" + _settings.Smooth + " volguard=" + _settings.VolumeGuard);
+            Log("settings: step=" + _settings.StepPerTick + " smooth=" + _settings.Smooth
+                + " volguard=" + _settings.VolumeGuard + " mode=" + (_settings.ScrollMode ? "scroll" : "volume"));
         }
 
         private void Log(string s)
@@ -643,12 +702,19 @@ namespace KnobRemap
                 bool burstStart = (now - _lastKnobMs) > 350;
                 _lastKnobMs = now;
 
-                if (burstStart && _settings.VolumeGuard)
+                if (burstStart)
                 {
-                    float v;
-                    if (Audio.TryGetVolume(out v)) { _volBefore = v; _volArmed = true; }
+                    // 记录静音状态：点按旋钮不应真的静音，只是切换模式
+                    bool m;
+                    if (Audio.TryGetMute(out m)) _muteBefore = m;
+
+                    if (_settings.VolumeGuard && _settings.ScrollMode)
+                    {
+                        float v;
+                        if (Audio.TryGetVolume(out v)) { _volBefore = v; _volArmed = true; }
+                    }
                 }
-                if (_settings.VolumeGuard)
+                if (_settings.VolumeGuard && _settings.ScrollMode)
                 {
                     _volTimer.Stop();
                     _volTimer.Start();
@@ -660,7 +726,7 @@ namespace KnobRemap
         private void OnVolumeCheck()
         {
             _volTimer.Stop();
-            if (!_volArmed || !_settings.VolumeGuard) return;
+            if (!_volArmed || !_settings.VolumeGuard || !_settings.ScrollMode) return;
             _volArmed = false;
             float cur;
             if (!Audio.TryGetVolume(out cur)) return;
@@ -669,6 +735,39 @@ namespace KnobRemap
                 Audio.TrySetVolume(_volBefore);
                 Log("VOL restored " + cur.ToString("0.000") + " -> " + _volBefore.ToString("0.000"));
             }
+        }
+
+        private void OnMuteCheck()
+        {
+            _muteTimer.Stop();
+            bool cur;
+            if (!Audio.TryGetMute(out cur)) return;
+            if (cur != _muteBefore)
+            {
+                Audio.TrySetMute(_muteBefore);
+                Log("MUTE restored " + cur + " -> " + _muteBefore);
+            }
+        }
+
+        private void ToggleMode()
+        {
+            _settings.ScrollMode = !_settings.ScrollMode;
+            _settings.Save();
+
+            // 切到音量模式时，取消进行中的音量还原，避免互相打架
+            _volArmed = false;
+            _volTimer.Stop();
+
+            Log("MODE -> " + (_settings.ScrollMode ? "scroll" : "volume"));
+            if (OnModeChanged != null) OnModeChanged(_settings.ScrollMode);
+        }
+
+        // 供托盘菜单调用（与点按旋钮等价）
+        public void ToggleModePublic()
+        {
+            ToggleMode();
+            _muteTimer.Stop();
+            _muteTimer.Start();
         }
 
         private IntPtr HookProc(int nCode, IntPtr wParam, IntPtr lParam)
@@ -687,8 +786,30 @@ namespace KnobRemap
 
                     if (isKnob && !_probe)
                     {
-                        if (down) QueueScroll(k.vkCode == VK_VOLUME_UP ? -1 : 1);
-                        return (IntPtr)1; // 吞掉原始音量键
+                        if (_settings.ScrollMode)
+                        {
+                            if (down) QueueScroll(k.vkCode == VK_VOLUME_UP ? -1 : 1);
+                            return (IntPtr)1; // 吞掉原始音量键
+                        }
+                        // 音量模式：放行，交回系统处理
+                    }
+                }
+
+                // 点按旋钮 = 切换「翻页 / 音量」模式
+                if (k.vkCode == VK_VOLUME_MUTE && (down || up))
+                {
+                    long delta = NowMs() - _lastKnobMs;
+                    bool isKnob = delta >= 0 && delta <= KNOB_WINDOW_MS;
+
+                    if (isKnob && !_probe)
+                    {
+                        if (down)
+                        {
+                            ToggleMode();
+                            _muteTimer.Stop();
+                            _muteTimer.Start();
+                        }
+                        return (IntPtr)1; // 吞掉静音，不真的静音
                     }
                 }
             }
