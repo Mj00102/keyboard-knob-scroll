@@ -257,24 +257,27 @@ namespace KnobRemap
 
             _tray = new NotifyIcon();
             _tray.Icon = MakeIcon();
-            _tray.Text = "KnobRemap · 旋钮滚动";
+            _tray.Text = TrayText(settings);
             _tray.Visible = true;
 
             BuildMenu(settings);
 
+            // 模式切换只更新托盘提示与菜单文字，不弹气泡
             _form.OnModeChanged = (scroll) =>
             {
                 if (_modeItem != null)
                     _modeItem.Text = "当前模式：" + (scroll ? "翻页" : "音量") + "（点按旋钮切换）";
-                _tray.ShowBalloonTip(1200, "模式切换",
-                    scroll ? "已切到【翻页】——转旋钮滚动页面" : "已切到【音量】——转旋钮调音量",
-                    ToolTipIcon.Info);
+                _tray.Text = TrayText(_settings);
             };
 
-            _tray.DoubleClick += (s, e) => _tray.ShowBalloonTip(1500, "KnobRemap",
-                "灵敏度: " + settings.StepPerTick.ToString("0.0", CultureInfo.InvariantCulture) + " 格/刻度"
-                + " · 模式: " + (settings.ScrollMode ? "翻页" : "音量"),
-                ToolTipIcon.Info);
+            _tray.DoubleClick += (s, e) => { }; // 双击不再弹提示
+        }
+
+        private static string TrayText(Settings s)
+        {
+            string t = "KnobRemap · " + (s.ScrollMode ? "翻页" : "音量")
+                     + " · " + s.StepPerTick.ToString("0.0", CultureInfo.InvariantCulture) + "格";
+            return t.Length > 63 ? t.Substring(0, 63) : t;
         }
 
         private readonly List<ToolStripMenuItem> _sensItems = new List<ToolStripMenuItem>();
@@ -362,10 +365,8 @@ namespace KnobRemap
             _settings.Save();
             foreach (var it in _sensItems)
                 it.Checked = Math.Abs((float)it.Tag - _settings.StepPerTick) < 0.001f;
+            _tray.Text = TrayText(_settings);
             _form.ApplySettings();
-            _tray.ShowBalloonTip(1200, "灵敏度",
-                "已设为 " + _settings.StepPerTick.ToString("0.0", CultureInfo.InvariantCulture) + " 格/刻度",
-                ToolTipIcon.Info);
         }
 
         private void ExitApp()
@@ -549,6 +550,7 @@ namespace KnobRemap
         private long _lastKnobMs = -100000;
 
         private readonly Dictionary<IntPtr, string> _devCache = new Dictionary<IntPtr, string>();
+        private readonly HashSet<string> _seenHid = new HashSet<string>();
         private readonly object _logLock = new object();
 
         // 滚动动画：以「滚轮单位」累积（120 单位 = 1 格），支持 0.2 格这种小数
@@ -600,6 +602,9 @@ namespace KnobRemap
 
         private void Log(string s)
         {
+            // 正式运行不写日志（避免磁盘磨损与隐私痕迹）；
+            // 只有 --probe 探测模式才记录，用于适配新键盘时排查。
+            if (!_probe) return;
             try
             {
                 lock (_logLock)
@@ -678,7 +683,23 @@ namespace KnobRemap
 
         private bool IsTargetDevice(string dev)
         {
-            return !string.IsNullOrEmpty(dev) && dev.IndexOf(_settings.Match, StringComparison.OrdinalIgnoreCase) >= 0;
+            if (string.IsNullOrEmpty(dev)) return false;
+
+            // 1) 直接匹配（USB 有线：...VID_05AC&PID_024F...）
+            if (dev.IndexOf(_settings.Match, StringComparison.OrdinalIgnoreCase) >= 0) return true;
+
+            // 2) 兼容蓝牙低功耗路径格式：...DEV_VID&0205AC_PID&024F...
+            //    匹配串形如 VID_05AC&PID_024F 时，退化为「VID 与 PID 各自出现即可」
+            var m = System.Text.RegularExpressions.Regex.Match(
+                _settings.Match, @"VID_([0-9A-Fa-f]{4})&PID_([0-9A-Fa-f]{4})");
+            if (m.Success)
+            {
+                string vid = m.Groups[1].Value;
+                string pid = m.Groups[2].Value;
+                return dev.IndexOf(vid, StringComparison.OrdinalIgnoreCase) >= 0
+                    && dev.IndexOf(pid, StringComparison.OrdinalIgnoreCase) >= 0;
+            }
+            return false;
         }
 
         private void HandleRawInput(IntPtr lParam)
@@ -696,6 +717,11 @@ namespace KnobRemap
                 if (hdr.dwType != RIM_TYPEHID) return;
 
                 string dev = DeviceName(hdr.hDevice);
+
+                // 探测模式：把见过的每个 HID 设备路径记一次，便于适配新键盘/新连接方式
+                if (_probe && _seenHid.Add(dev))
+                    Log("HID seen: " + ShortDev(dev));
+
                 if (!IsTargetDevice(dev)) return;
 
                 long now = NowMs();
