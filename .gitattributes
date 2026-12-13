@@ -1,0 +1,10 @@
+* text=auto
+
+# 批处理必须保持 CRLF，否则 cmd.exe 会解析错误
+*.bat text eol=crlf
+*.cmd text eol=crlf
+
+# 源码保持 LF
+*.cs  text eol=lf
+*.md  text eol=lf
+*.ini text eol=lf
